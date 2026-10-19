@@ -1,0 +1,14 @@
+Enter the number of TAC instructions: 5
+Enter the TAC instructions:
+t1 = 10 + 20
+t2 = 5 * 4
+t3 = a + 10
+t4 = 30 - 12
+t5 = t1 + t2
+
+Optimized Three-Address Code:
+t1 = 30
+t2 = 20
+t3 = a + 10
+t4 = 18
+t5 = t1 + t2

@@ -1,0 +1,15 @@
+Enter the number of TAC instructions: 3
+Enter the TAC instructions:
+t1 = a + b
+t2 = t1 * c
+x = t2
+
+Generated Target Code:
+MOV R0, a
+ADD R0, b
+MOV t1, R0
+MOV R0, t1
+MUL R0, c
+MOV t2, R0
+MOV R0, t2
+MOV x, R0

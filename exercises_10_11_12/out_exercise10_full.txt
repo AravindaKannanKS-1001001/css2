@@ -1,0 +1,5 @@
+Enter an arithmetic expression: a+b*c
+
+Three-Address Code:
+t1 = b * c
+t2 = a + t1
