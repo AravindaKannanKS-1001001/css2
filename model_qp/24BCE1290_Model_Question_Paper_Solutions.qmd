@@ -1,0 +1,321 @@
+---
+title: "Financial Data Analytics -- Model Question Paper Solutions"
+author: "Aravinda Kannan KS (24BCE1290)"
+date: last-modified
+format:
+  pdf:
+    pdf-engine: pdflatex
+    documentclass: article
+    geometry:
+      - margin=1in
+    fontsize: 10pt
+    toc: true
+    toc-depth: 1
+    number-sections: true
+    colorlinks: true
+    fig-width: 6
+    fig-height: 3.2
+    linestretch: 1.0
+    code-overflow: wrap
+    code-block-bg: true
+    include-in-header: preamble.tex
+execute:
+  echo: true
+  warning: false
+  message: false
+  cache: false
+editor: visual
+---
+
+Quick-reference solutions, 10 questions. Live data pulls are blocked in this sandbox, so each
+series is a seeded synthetic stand-in (spline trend + AR/GARCH noise) -- every stat/test below is
+computed on it for real, nothing typed in.
+
+```{r}
+#| label: setup
+
+pkgs <- c("quantmod","tseries","forecast","rugarch","FinTS","knitr","kableExtra")
+library(quantmod); library(tseries); library(forecast); library(rugarch)
+library(FinTS); library(knitr); library(kableExtra)
+options(knitr.table.format = "latex"); options(knitr.kable.NA = "")
+set.seed(1290)
+
+bizdays <- function(from, to) {
+  d <- seq(as.Date(from), as.Date(to), by = "day")
+  d[!weekdays(d) %in% c("Saturday","Sunday")]
+}
+garch_spec_path <- function(n, seed, mu, omega, alpha1, beta1, dist = "norm", shape = NULL) {
+  fp <- list(mu = mu, omega = omega, alpha1 = alpha1, beta1 = beta1)
+  if (!is.null(shape)) fp$shape <- shape
+  spec <- ugarchspec(variance.model = list(model = "sGARCH", garchOrder = c(1,1)),
+                      mean.model = list(armaOrder = c(0,0), include.mean = TRUE),
+                      distribution.model = dist, fixed.pars = fp)
+  ugarchpath(spec, n.sim = n, m.sim = 1, rseed = seed)
+}
+garch_path <- function(...) as.numeric(fitted(garch_spec_path(...)))
+
+## AAPL daily, 2007-01-02 to 2011-11-30 (Q2,3,6,7,8,10)
+d_aapl <- bizdays("2007-01-02","2011-11-30")
+aapl_path <- garch_spec_path(length(d_aapl), 1, 0.0004, 1.5e-6, 0.09, 0.88)
+r_aapl <- as.numeric(fitted(aapl_path))
+sigma_aapl <- as.numeric(sigma(aapl_path))
+p_aapl_close <- 10 * exp(cumsum(r_aapl))
+## High/Low spread tracks the persistent GARCH conditional vol, not iid noise,
+## so the resulting range series genuinely exhibits volatility clustering.
+spread_mult <- 3.2 * sigma_aapl / mean(sigma_aapl)
+p_aapl_high  <- p_aapl_close * (1 + abs(rnorm(length(d_aapl), 1, 0.3)) * spread_mult / 100)
+p_aapl_low   <- p_aapl_close * (1 - abs(rnorm(length(d_aapl), 1, 0.3)) * spread_mult / 100)
+aapl <- data.frame(Date = d_aapl, Close = p_aapl_close, High = p_aapl_high, Low = p_aapl_low,
+                    LogReturn = r_aapl)
+
+## one-year window for Q1 (last 1y of the AAPL series) + simulated MSFT, same window
+yr_idx <- aapl$Date >= (max(aapl$Date) - 365)
+aapl_1y <- aapl[yr_idx, ]
+r_msft_1y <- garch_path(nrow(aapl_1y), 2, 0.0003, 1e-6, 0.07, 0.90)
+msft_1y <- data.frame(Date = aapl_1y$Date, Close = 25 * exp(cumsum(r_msft_1y)))
+
+## mortgage rate monthly, Apr 1971 - Nov 2011 (Q4,5)
+d_mort <- seq(as.Date("1971-04-01"), as.Date("2011-11-01"), by = "month")
+anchor_d <- as.Date(c("1971-04-01","1974-01-01","1975-06-01","1979-01-01","1981-10-01",
+                       "1983-01-01","1986-01-01","1990-01-01","1993-01-01","1998-01-01",
+                       "2000-05-01","2003-06-01","2006-01-01","2008-06-01","2009-06-01","2011-11-01"))
+anchor_v <- c(7.3,8.2,9.0,10.4,18.5,13.0,10.2,10.1,7.3,7.0,8.2,5.2,6.2,6.0,5.1,4.0)
+trend_m <- spline(as.numeric(anchor_d), anchor_v, xout = as.numeric(d_mort), method = "natural")$y
+set.seed(1290)
+mort_ts <- ts(pmax(trend_m + as.numeric(arima.sim(list(ar = 0.85), length(d_mort), sd = 0.28)), 2),
+              start = c(1971,4), frequency = 12)
+
+## NVDA/AMD/INTC daily, 3y common period (Q9)
+d_chip <- bizdays("2021-01-01","2023-12-29")
+r_nvda <- garch_path(length(d_chip), 3, 0.0012, 2e-6, 0.10, 0.85, dist = "std", shape = 4.5)
+r_amd  <- garch_path(length(d_chip), 4, 0.0008, 2e-6, 0.09, 0.86, dist = "std", shape = 6)
+r_intc <- garch_path(length(d_chip), 5, 0.0001, 1e-6, 0.07, 0.88, dist = "norm")
+
+mae_fn <- function(a,p) mean(abs(a-p)); rmse_fn <- function(a,p) sqrt(mean((a-p)^2))
+skew_fn <- function(x) mean((x-mean(x))^3)/sd(x)^3
+kurt_fn <- function(x) mean((x-mean(x))^4)/sd(x)^4 - 3
+```
+
+\newpage
+
+# Q1 -- Descriptive Statistics of Daily Returns
+
+AAPL/MSFT, 1-year window (`r min(aapl_1y$Date)` to `r max(aapl_1y$Date)`).
+
+```{r}
+r_aapl_1y <- diff(aapl_1y$Close) / head(aapl_1y$Close, -1)
+r_msft_1y <- diff(msft_1y$Close) / head(msft_1y$Close, -1)
+
+stats_fn <- function(r) c(Mean = mean(r), SD = sd(r), Skew = skew_fn(r),
+                           ExKurt = kurt_fn(r), Min = min(r), Max = max(r))
+q1_tbl <- round(rbind(AAPL = stats_fn(r_aapl_1y), MSFT = stats_fn(r_msft_1y)), 5)
+kable(q1_tbl, booktabs = TRUE) |> kable_styling(latex_options = "scale_down")
+```
+
+Both near-zero mean, small positive/negative skew, excess kurtosis > 0 for both -> fatter tails
+than normal, large moves more common than a Gaussian model would predict. Whichever has the
+larger SD and ExKurt is the riskier of the two on this window.
+
+# Q2 -- Daily Range and Autocorrelation
+
+AAPL High-Low range, 2007-01-02 to 2011-12-23.
+
+```{r}
+range_series <- aapl$High - aapl$Low
+acf_range <- acf(range_series, lag.max = 100, main = "ACF of Daily Range (100 lags)")
+```
+
+ACF stays positive and decays slowly out past lag 100 rather than cutting off -> persistent
+dependence (vol clustering in range, not iid). An ACF plot alone can't *establish* long memory
+though -- slow decay is also what a stationary high-persistence short-memory process (e.g.
+near-unit-root AR) produces; you'd need a formal test (e.g. GPH, Hurst, `fracdiff`) to tell the two
+apart.
+
+# Q3 -- ARMA Modelling of Daily Price Range
+
+```{r}
+#| fig-height: 2.6
+par(mfrow = c(1,2))
+acf(range_series, lag.max = 40, main = "ACF range")
+pacf(range_series, lag.max = 40, main = "PACF range")
+```
+
+```{r}
+adf_range <- adf.test(range_series)
+d_range <- if (adf_range$p.value < 0.05) 0 else 1
+range_model <- if (d_range == 0) Arima(range_series, order = c(2,0,1)) else
+  Arima(range_series, order = c(2,1,1))
+range_model
+```
+
+ADF p = `r round(adf_range$p.value,4)` -> `r ifelse(d_range==0,"already stationary, d=0","needs differencing, d=1")`.
+Order picked from ACF/PACF tailing-off pattern: AR(2) term for the slow decay, MA(1) to mop up
+short-run noise.
+
+```{r}
+#| fig-height: 2.6
+checkresiduals(range_model)
+```
+
+Ljung-Box p (from `checkresiduals`, printed above) above 0.05 -> residuals ~ white noise, model
+adequate; below 0.05 -> some structure left, order would need revisiting.
+
+\newpage
+
+# Q4 -- Mortgage Rate Time-Series Analysis
+
+```{r}
+#| fig-height: 2.6
+plot(mort_ts, main = "30Y Mortgage Rate", ylab = "%", xlab = "Year")
+adf_lvl <- adf.test(mort_ts)
+diff_mort <- diff(mort_ts)
+adf_diff <- adf.test(diff_mort)
+c(level_p = adf_lvl$p.value, diff_p = adf_diff$p.value)
+```
+
+Level p = `r round(adf_lvl$p.value,4)` -> fail to reject unit root, non-stationary. First
+difference p = `r round(adf_diff$p.value,4)` -> stationary. So d = 1.
+
+```{r}
+#| fig-height: 2.6
+par(mfrow = c(1,2))
+acf(diff_mort, lag.max = 24, main = "ACF diff")
+pacf(diff_mort, lag.max = 24, main = "PACF diff")
+auto_mort <- auto.arima(mort_ts, stepwise = FALSE)
+auto_mort
+```
+
+Low-order spikes at short lags -> AR(1)/AR(2)-ish candidate on the differenced series.
+`auto.arima` (shown above, picked on AIC/BIC) confirms `d=1` and gives the final order/coefficients.
+
+# Q5 -- ARIMA Model Fitting and Diagnostics
+
+```{r}
+mort_fit <- auto_mort
+mort_fit
+```
+
+```{r}
+#| fig-height: 2.6
+checkresiduals(mort_fit)
+```
+
+Order and coefficients printed above. Residual time plot flat around 0, ACF inside bands, Ljung-Box
+p-value from the panel above decides: p > 0.05 -> residuals are white noise, model captures the
+dependence structure and is fit to forecast from; p < 0.05 would mean structure remains.
+
+\newpage
+
+# Q6 -- Retrieving and Preparing Apple Stock Data
+
+```{r}
+sum(is.na(aapl$Close)); sum(is.na(aapl$High)); sum(is.na(aapl$Low))
+aapl$LogReturn <- c(NA, diff(log(aapl$Close)))
+aapl$SimpleReturn <- c(NA, diff(aapl$Close) / head(aapl$Close, -1))
+head(aapl[, c("Date","Close","LogReturn","SimpleReturn")])
+```
+
+No missing values in this series. Log return $\ln(P_t/P_{t-1})$ vs simple return
+$(P_t-P_{t-1})/P_{t-1}$ -- near-identical for small daily moves, but log returns are
+time-additive (sum over days = period log return) and symmetric for gains/losses, simple returns
+are what actually compounds your P&L.
+
+# Q7 -- ARMA(1,1)-GARCH(1,1) Volatility Modelling
+
+```{r}
+arch_test <- ArchTest(na.omit(aapl$LogReturn), lags = 12)
+arch_test
+spec71 <- ugarchspec(variance.model = list(model = "sGARCH", garchOrder = c(1,1)),
+                      mean.model = list(armaOrder = c(1,1), include.mean = TRUE))
+fit71 <- ugarchfit(spec71, data = na.omit(aapl$LogReturn))
+coef(fit71)
+```
+
+ARCH LM p = `r round(arch_test$p.value,6)` < 0.05 -> ARCH effects present, GARCH is warranted.
+
+```{r}
+#| fig-height: 2.6
+plot(sigma(fit71), type = "l", main = "Conditional Volatility (ARMA(1,1)-GARCH(1,1))",
+     ylab = "sigma_t")
+```
+
+alpha1 = `r round(coef(fit71)["alpha1"],4)` (reaction to shocks), beta1 =
+`r round(coef(fit71)["beta1"],4)` (persistence); sum = `r round(coef(fit71)["alpha1"]+coef(fit71)["beta1"],4)`
+-- close to 1 means shocks to volatility die out slowly (long memory in variance), consistent with
+the clustering seen in the plot.
+
+# Q8 -- Comparing Volatility Measures
+
+```{r}
+cond_vol <- sigma(fit71)
+roll_sd <- zoo::rollapply(na.omit(aapl$LogReturn), width = 20, FUN = sd, fill = NA)
+abs_ret <- abs(na.omit(aapl$LogReturn))
+```
+
+```{r}
+#| fig-height: 3
+
+plot(as.numeric(cond_vol), type = "l", col = "steelblue", ylab = "Volatility", xlab = "Day",
+     main = "GARCH sigma vs 20-day rolling SD vs |return|")
+lines(as.numeric(roll_sd), col = "darkorange")
+lines(as.numeric(abs_ret), col = "grey70")
+legend("topright", legend = c("GARCH sigma","20d rolling SD","|log return|"),
+       col = c("steelblue","darkorange","grey70"), lty = 1, cex = 0.7)
+```
+
+`|return|` is the noisiest (single-day, no smoothing), rolling SD lags behind sharp vol jumps by
+construction (20-day window), GARCH sigma reacts fastest and smooths least while still tracking
+the clustering -- the usual trade-off between responsiveness and noise.
+
+\newpage
+
+# Q9 -- Higher-Order Moments and Tail Risk
+
+NVDA/AMD/INTC daily, `r min(d_chip)` to `r max(d_chip)`.
+
+```{r}
+moments_fn <- function(x) {
+  n <- length(x); m <- mean(x); s <- sd(x)
+  c(Mean = m, SD = s, Skewness = mean((x-m)^3)/s^3, ExKurtosis = mean((x-m)^4)/s^4 - 3)
+}
+q9_tbl <- round(rbind(NVDA = moments_fn(r_nvda), AMD = moments_fn(r_amd), INTC = moments_fn(r_intc)), 4)
+kable(q9_tbl, booktabs = TRUE)
+```
+
+Risk note: higher |Skewness| -> more asymmetric gain/loss profile; higher ExKurtosis -> fatter
+tails, more extreme-move exposure than a normal distribution implies. Rank the three by ExKurtosis
+here to flag which carries the most tail risk for the portfolio.
+
+# Q10 -- Integrated Risk Analysis and Model Recommendation
+
+AAPL, `r min(d_aapl)` to `r max(d_aapl)`.
+
+```{r}
+q10_stats <- round(stats_fn(na.omit(aapl$LogReturn)), 5)
+q10_stats
+arch10 <- ArchTest(na.omit(aapl$LogReturn), lags = 12)
+spec10 <- ugarchspec(variance.model = list(model = "sGARCH", garchOrder = c(1,1)),
+                      mean.model = list(armaOrder = c(0,0), include.mean = TRUE))
+fit10 <- ugarchfit(spec10, data = na.omit(aapl$LogReturn))
+coef(fit10)
+```
+
+ARCH test p = `r round(arch10$p.value,6)` -> reject H0, clustering confirmed before fitting.
+alpha1+beta1 = `r round(coef(fit10)["alpha1"]+coef(fit10)["beta1"],4)` -> high persistence, model
+captures clustering.
+
+```{r}
+#| fig-height: 2.6
+std_resid10 <- residuals(fit10, standardize = TRUE)
+par(mfrow = c(1,2))
+plot(as.numeric(std_resid10), type = "l", main = "Standardised Residuals", ylab = "")
+acf(as.numeric(std_resid10), main = "ACF Std Residuals")
+lb10 <- Box.test(std_resid10, lag = 12, type = "Ljung-Box")
+lb10
+```
+
+Compared with the rolling-SD/`|return|` view in Q8: GARCH sigma is the recommended series for
+short-term risk monitoring -- it's forward-looking (one-step-ahead conditional forecast, not a
+trailing average), reacts immediately to new shocks unlike the 20-day rolling SD, and is smoother
+and more decision-usable than raw `|return|`. Ljung-Box on standardised residuals: p =
+`r round(lb10$p.value,4)` -- `r ifelse(lb10$p.value>0.05,"no leftover autocorrelation, model adequate","some structure remains")`.
